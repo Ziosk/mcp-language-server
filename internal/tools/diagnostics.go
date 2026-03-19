@@ -21,28 +21,39 @@ func GetDiagnosticsForFile(ctx context.Context, client *lsp.Client, filePath str
 		}
 	}
 
-	err := client.OpenFile(ctx, filePath)
-	if err != nil {
-		return "", fmt.Errorf("could not open file: %v", err)
+	uri := protocol.DocumentUri(lsp.FilePathToURI(filePath))
+
+	// Clear stale cached diagnostics so we only return fresh results
+	client.ClearFileDiagnostics(uri)
+
+	if client.IsFileOpen(filePath) {
+		err := client.NotifyChange(ctx, filePath)
+		if err != nil {
+			return "", fmt.Errorf("could not refresh file: %v", err)
+		}
+	} else {
+		err := client.OpenFile(ctx, filePath)
+		if err != nil {
+			return "", fmt.Errorf("could not open file: %v", err)
+		}
 	}
 
-	// Wait for diagnostics
-	// TODO: wait for notification
-	time.Sleep(time.Second * 3)
+	// Wait for clangd to publish diagnostics (up to 30s for large files)
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if !client.WaitForDiagnostics(waitCtx, uri) {
+		toolsLogger.Warn("Timed out waiting for diagnostics on %s", filePath)
+	}
 
-	// Convert the file path to URI format
-	uri := protocol.DocumentUri("file://" + filePath)
-
-	// Request fresh diagnostics
+	// Try pull diagnostics as well (some LSP servers support it)
 	diagParams := protocol.DocumentDiagnosticParams{
 		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
 	}
-	_, err = client.Diagnostic(ctx, diagParams)
+	_, err := client.Diagnostic(ctx, diagParams)
 	if err != nil {
-		toolsLogger.Error("Failed to get diagnostics: %v", err)
+		toolsLogger.Debug("Pull diagnostics not supported: %v", err)
 	}
 
-	// Get diagnostics from the cache
 	diagnostics := client.GetFileDiagnostics(uri)
 
 	if len(diagnostics) == 0 {

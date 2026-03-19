@@ -13,6 +13,7 @@ import (
 
 	"github.com/isaacphi/mcp-language-server/internal/logging"
 	"github.com/isaacphi/mcp-language-server/internal/lsp"
+	"github.com/isaacphi/mcp-language-server/internal/protocol"
 	"github.com/isaacphi/mcp-language-server/internal/watcher"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -24,6 +25,7 @@ type config struct {
 	workspaceDir string
 	lspCommand   string
 	lspArgs      []string
+	seedFile     string
 }
 
 type mcpServer struct {
@@ -39,6 +41,7 @@ func parseConfig() (*config, error) {
 	cfg := &config{}
 	flag.StringVar(&cfg.workspaceDir, "workspace", "", "Path to workspace directory")
 	flag.StringVar(&cfg.lspCommand, "lsp", "", "LSP command to run (args should be passed after --)")
+	flag.StringVar(&cfg.seedFile, "seed-file", "", "File to open after init to trigger background indexing")
 	flag.Parse()
 
 	// Get remaining args after -- as LSP arguments
@@ -90,6 +93,13 @@ func (s *mcpServer) initializeLSP() error {
 		return fmt.Errorf("failed to create LSP client: %v", err)
 	}
 	s.lspClient = client
+
+	if client.Cmd.Process != nil {
+		if err := lsp.WriteTrackingFile(os.Getpid(), client.Cmd.Process.Pid); err != nil {
+			coreLogger.Warn("Failed to write tracking file: %v", err)
+		}
+	}
+
 	s.workspaceWatcher = watcher.NewWorkspaceWatcher(client)
 
 	initResult, err := client.InitializeLSPClient(s.ctx, s.config.workspaceDir)
@@ -100,7 +110,48 @@ func (s *mcpServer) initializeLSP() error {
 	coreLogger.Debug("Server capabilities: %+v", initResult.Capabilities)
 
 	go s.workspaceWatcher.WatchWorkspace(s.ctx, s.config.workspaceDir)
+
+	if s.config.seedFile != "" {
+		seedPath := s.config.seedFile
+		if !filepath.IsAbs(seedPath) {
+			seedPath = filepath.Join(s.config.workspaceDir, seedPath)
+		}
+		coreLogger.Info("Opening seed file to trigger background indexing: %s", seedPath)
+		if err := client.OpenFile(s.ctx, seedPath); err != nil {
+			coreLogger.Error("Failed to open seed file: %v", err)
+		} else {
+			s.waitForIndex(client)
+		}
+	}
+
 	return client.WaitForServerReady(s.ctx)
+}
+
+func (s *mcpServer) waitForIndex(client *lsp.Client) {
+	const maxWait = 60 * time.Second
+	const pollInterval = 2 * time.Second
+	deadline := time.Now().Add(maxWait)
+
+	coreLogger.Info("Waiting up to %v for background index to become ready...", maxWait)
+	for time.Now().Before(deadline) {
+		time.Sleep(pollInterval)
+
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		result, err := client.Symbol(ctx, protocol.WorkspaceSymbolParams{Query: "main"})
+		cancel()
+
+		if err != nil {
+			coreLogger.Debug("Index not ready yet: %v", err)
+			continue
+		}
+
+		symbols, err := result.Results()
+		if err == nil && len(symbols) > 0 {
+			coreLogger.Info("Background index ready (%d symbols found)", len(symbols))
+			return
+		}
+	}
+	coreLogger.Warn("Background index warmup timed out after %v, proceeding anyway", maxWait)
 }
 
 func (s *mcpServer) start() error {
@@ -125,6 +176,8 @@ func (s *mcpServer) start() error {
 
 func main() {
 	coreLogger.Info("MCP Language Server starting")
+
+	lsp.CleanupOrphans()
 
 	done := make(chan struct{})
 	sigChan := make(chan os.Signal, 1)
@@ -192,6 +245,10 @@ func main() {
 
 func cleanup(s *mcpServer, done chan struct{}) {
 	coreLogger.Info("Cleanup initiated for PID: %d", os.Getpid())
+
+	if err := lsp.RemoveTrackingFile(os.Getpid()); err != nil {
+		coreLogger.Warn("Failed to remove tracking file: %v", err)
+	}
 
 	// Create a context with timeout for shutdown operations
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

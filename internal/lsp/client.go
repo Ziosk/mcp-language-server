@@ -41,9 +41,16 @@ type Client struct {
 	diagnostics   map[protocol.DocumentUri][]protocol.Diagnostic
 	diagnosticsMu sync.RWMutex
 
+	// Diagnostic waiters: keyed by URI, signaled when publishDiagnostics arrives
+	diagWaiters   map[protocol.DocumentUri][]chan struct{}
+	diagWaitersMu sync.Mutex
+
 	// Files are currently opened by the LSP
 	openFiles   map[string]*OpenFileInfo
 	openFilesMu sync.RWMutex
+
+	// jobCloser releases the Windows Job Object handle (or nil on Linux/macOS)
+	jobCloser io.Closer
 }
 
 func NewClient(command string, args ...string) (*Client, error) {
@@ -75,13 +82,23 @@ func NewClient(command string, args ...string) (*Client, error) {
 		notificationHandlers:  make(map[string]NotificationHandler),
 		serverRequestHandlers: make(map[string]ServerRequestHandler),
 		diagnostics:           make(map[protocol.DocumentUri][]protocol.Diagnostic),
+		diagWaiters:           make(map[protocol.DocumentUri][]chan struct{}),
 		openFiles:             make(map[string]*OpenFileInfo),
 	}
+
+	configureChildProcess(cmd)
 
 	// Start the LSP server process
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start LSP server: %w", err)
 	}
+
+	closer, err := linkChildProcess(cmd)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		return nil, fmt.Errorf("failed to link child process: %w", err)
+	}
+	client.jobCloser = closer
 
 	// Handle stderr in a separate goroutine with proper logging
 	go func() {
@@ -113,12 +130,21 @@ func (c *Client) RegisterServerRequestHandler(method string, handler ServerReque
 	c.serverRequestHandlers[method] = handler
 }
 
+func workspaceToURI(dir string) string {
+	dir = strings.ReplaceAll(dir, "\\", "/")
+	if len(dir) >= 2 && dir[1] == ':' {
+		return "file:///" + dir
+	}
+	return "file://" + dir
+}
+
 func (c *Client) InitializeLSPClient(ctx context.Context, workspaceDir string) (*protocol.InitializeResult, error) {
+	wsURI := workspaceToURI(workspaceDir)
 	initParams := &protocol.InitializeParams{
 		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
 			WorkspaceFolders: []protocol.WorkspaceFolder{
 				{
-					URI:  protocol.URI("file://" + workspaceDir),
+					URI:  protocol.URI(wsURI),
 					Name: workspaceDir,
 				},
 			},
@@ -131,7 +157,7 @@ func (c *Client) InitializeLSPClient(ctx context.Context, workspaceDir string) (
 				Version: "0.1.0",
 			},
 			RootPath: workspaceDir,
-			RootURI:  protocol.DocumentUri("file://" + workspaceDir),
+			RootURI:  protocol.DocumentUri(wsURI),
 			Capabilities: protocol.ClientCapabilities{
 				Workspace: protocol.WorkspaceClientCapabilities{
 					Configuration: true,
@@ -264,6 +290,13 @@ func (c *Client) Close() error {
 	err := c.Cmd.Wait()
 	close(forcedKill) // Stop the force kill goroutine
 
+	if c.jobCloser != nil {
+		if closeErr := c.jobCloser.Close(); closeErr != nil {
+			lspLogger.Error("Failed to close job handle: %v", closeErr)
+		}
+		c.jobCloser = nil
+	}
+
 	return err
 }
 
@@ -286,8 +319,17 @@ type OpenFileInfo struct {
 	URI     protocol.DocumentUri
 }
 
+func FilePathToURI(path string) string {
+	path = strings.ReplaceAll(path, "\\", "/")
+	if len(path) >= 2 && path[1] == ':' {
+		path = strings.ToUpper(path[:1]) + path[1:]
+		return "file:///" + path
+	}
+	return "file://" + path
+}
+
 func (c *Client) OpenFile(ctx context.Context, filepath string) error {
-	uri := fmt.Sprintf("file://%s", filepath)
+	uri := FilePathToURI(filepath)
 
 	c.openFilesMu.Lock()
 	if _, exists := c.openFiles[uri]; exists {
@@ -328,7 +370,7 @@ func (c *Client) OpenFile(ctx context.Context, filepath string) error {
 }
 
 func (c *Client) NotifyChange(ctx context.Context, filepath string) error {
-	uri := fmt.Sprintf("file://%s", filepath)
+	uri := FilePathToURI(filepath)
 
 	content, err := os.ReadFile(filepath)
 	if err != nil {
@@ -367,7 +409,7 @@ func (c *Client) NotifyChange(ctx context.Context, filepath string) error {
 }
 
 func (c *Client) CloseFile(ctx context.Context, filepath string) error {
-	uri := fmt.Sprintf("file://%s", filepath)
+	uri := FilePathToURI(filepath)
 
 	c.openFilesMu.Lock()
 	if _, exists := c.openFiles[uri]; !exists {
@@ -394,7 +436,7 @@ func (c *Client) CloseFile(ctx context.Context, filepath string) error {
 }
 
 func (c *Client) IsFileOpen(filepath string) bool {
-	uri := fmt.Sprintf("file://%s", filepath)
+	uri := FilePathToURI(filepath)
 	c.openFilesMu.RLock()
 	defer c.openFilesMu.RUnlock()
 	_, exists := c.openFiles[uri]
@@ -430,4 +472,41 @@ func (c *Client) GetFileDiagnostics(uri protocol.DocumentUri) []protocol.Diagnos
 	defer c.diagnosticsMu.RUnlock()
 
 	return c.diagnostics[uri]
+}
+
+// ClearFileDiagnostics removes cached diagnostics for the given URI so a fresh
+// publishDiagnostics notification is the only source.
+func (c *Client) ClearFileDiagnostics(uri protocol.DocumentUri) {
+	c.diagnosticsMu.Lock()
+	delete(c.diagnostics, uri)
+	c.diagnosticsMu.Unlock()
+}
+
+// WaitForDiagnostics blocks until a publishDiagnostics notification arrives for
+// the given URI or the context expires. Returns true if diagnostics were received.
+func (c *Client) WaitForDiagnostics(ctx context.Context, uri protocol.DocumentUri) bool {
+	ch := make(chan struct{}, 1)
+
+	c.diagWaitersMu.Lock()
+	c.diagWaiters[uri] = append(c.diagWaiters[uri], ch)
+	c.diagWaitersMu.Unlock()
+
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// NotifyDiagnosticsReceived signals all waiters for the given URI.
+func (c *Client) NotifyDiagnosticsReceived(uri protocol.DocumentUri) {
+	c.diagWaitersMu.Lock()
+	waiters := c.diagWaiters[uri]
+	delete(c.diagWaiters, uri)
+	c.diagWaitersMu.Unlock()
+
+	for _, ch := range waiters {
+		close(ch)
+	}
 }

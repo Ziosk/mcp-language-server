@@ -1584,17 +1584,13 @@ func (t *Or_Result_workspace_symbol) UnmarshalJSON(x []byte) error {
 		t.Value = nil
 		return nil
 	}
-	decoder326 := json.NewDecoder(bytes.NewReader(x))
-	decoder326.DisallowUnknownFields()
 	var h326 []SymbolInformation
-	if err := decoder326.Decode(&h326); err == nil {
+	if err := json.Unmarshal(x, &h326); err == nil {
 		t.Value = h326
 		return nil
 	}
-	decoder327 := json.NewDecoder(bytes.NewReader(x))
-	decoder327.DisallowUnknownFields()
 	var h327 []WorkspaceSymbol
-	if err := decoder327.Decode(&h327); err == nil {
+	if err := json.Unmarshal(x, &h327); err == nil {
 		t.Value = h327
 		return nil
 	}
