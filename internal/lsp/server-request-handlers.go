@@ -119,12 +119,20 @@ func HandleDiagnostics(client *Client, params json.RawMessage) {
 		return
 	}
 
+	// Normalize to the same file:// form as FilePathToURI so map keys and
+	// PrepareWaitForDiagnostics match regardless of drive-letter casing or
+	// encoding differences from the server (LSP allows multiple valid forms).
+	uri := diagParams.URI
+	if p := uri.Path(); p != "" {
+		uri = protocol.DocumentUri(FilePathToURI(p))
+	}
+
 	// Save diagnostics in client
 	client.diagnosticsMu.Lock()
-	client.diagnostics[diagParams.URI] = diagParams.Diagnostics
+	client.diagnostics[uri] = diagParams.Diagnostics
 	client.diagnosticsMu.Unlock()
 
-	client.NotifyDiagnosticsReceived(diagParams.URI)
+	client.NotifyDiagnosticsReceived(uri)
 
-	lspLogger.Info("Received diagnostics for %s: %d items", diagParams.URI, len(diagParams.Diagnostics))
+	lspLogger.Info("Received diagnostics for %s: %d items", uri, len(diagParams.Diagnostics))
 }

@@ -477,6 +477,18 @@ func (c *Client) GetFileDiagnostics(uri protocol.DocumentUri) []protocol.Diagnos
 	return c.diagnostics[uri]
 }
 
+// GetFileDiagnosticsCached returns the cached diagnostics for uri and whether
+// any publishDiagnostics notification has ever been received for that URI
+// (even one with an empty list). The bool is false if the server has not yet
+// published for this file.
+func (c *Client) GetFileDiagnosticsCached(uri protocol.DocumentUri) ([]protocol.Diagnostic, bool) {
+	c.diagnosticsMu.RLock()
+	defer c.diagnosticsMu.RUnlock()
+
+	diags, ok := c.diagnostics[uri]
+	return diags, ok
+}
+
 // ClearFileDiagnostics removes cached diagnostics for the given URI so a fresh
 // publishDiagnostics notification is the only source.
 func (c *Client) ClearFileDiagnostics(uri protocol.DocumentUri) {

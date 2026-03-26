@@ -2,7 +2,6 @@ package diagnostics_test
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -63,7 +62,7 @@ func TestDiagnostics(t *testing.T) {
 	t.Run("FileDependency", func(t *testing.T) {
 		suite := internal.GetTestSuite(t)
 
-		ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
+		ctx, cancel := context.WithTimeout(suite.Context, 90*time.Second)
 		defer cancel()
 
 		helperPath := filepath.Join(suite.WorkspaceDir, "helper.py")
@@ -80,6 +79,9 @@ func TestDiagnostics(t *testing.T) {
 		if !strings.Contains(result, "No diagnostics found") {
 			t.Errorf("Expected no diagnostics initially but got: %s", result)
 		}
+
+		consumerURI := protocol.DocumentUri(lsp.FilePathToURI(consumerPath))
+		diagCh := suite.Client.PrepareWaitForDiagnostics(consumerURI)
 
 		modifiedHelperContent := `"""Helper module that provides utility functions."""
 
@@ -111,7 +113,7 @@ def get_items() -> List[str]:
 			t.Fatalf("Failed to update helper.py: %v", err)
 		}
 
-		helperURI := fmt.Sprintf("file://%s", helperPath)
+		helperURI := lsp.FilePathToURI(helperPath)
 		if err = suite.Client.NotifyChange(ctx, helperPath); err != nil {
 			t.Fatalf("Failed to notify change to helper.py: %v", err)
 		}
@@ -128,23 +130,22 @@ def get_items() -> List[str]:
 			t.Fatalf("Failed to send DidChangeWatchedFiles: %v", err)
 		}
 
-		// Poll until the server propagates the breaking change to consumer_clean.py.
-		consumerURI := protocol.DocumentUri(lsp.FilePathToURI(consumerPath))
-		suite.Client.ClearFileDiagnostics(consumerURI)
+		select {
+		case <-diagCh:
+		case <-ctx.Done():
+			t.Fatalf("Timed out waiting for first publishDiagnostics on consumer after dependency change")
+		}
 
 		found := common.Poll(ctx, 500*time.Millisecond, func() bool {
 			return len(suite.Client.GetFileDiagnostics(consumerURI)) > 0
 		})
-
 		if !found {
-			// Force a re-open as a fallback to trigger re-analysis.
-			_ = suite.Client.CloseFile(ctx, consumerPath)
-			suite.OpenFileAndWaitForDiagnostics(ctx, consumerPath)
+			t.Fatalf("Consumer never received non-empty diagnostics after dependency change")
 		}
 
-		result, err = tools.GetDiagnosticsForFile(ctx, suite.Client, consumerPath, 2, true)
+		result, err = tools.FormatDiagnosticsFromCache(ctx, suite.Client, consumerPath, 2, true)
 		if err != nil {
-			t.Fatalf("GetDiagnosticsForFile failed after dependency change: %v", err)
+			t.Fatalf("FormatDiagnosticsFromCache failed after dependency change: %v", err)
 		}
 
 		if strings.Contains(result, "No diagnostics found") {

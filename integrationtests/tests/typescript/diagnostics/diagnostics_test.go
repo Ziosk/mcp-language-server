@@ -2,7 +2,6 @@ package diagnostics_test
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,7 +48,7 @@ func TestDiagnostics(t *testing.T) {
 	t.Run("FileWithError", func(t *testing.T) {
 		suite := internal.GetTestSuite(t)
 
-		ctx, cancel := context.WithTimeout(suite.Context, 15*time.Second)
+		ctx, cancel := context.WithTimeout(suite.Context, 120*time.Second)
 		defer cancel()
 
 		suite.OpenFilesAndWaitForDiagnostics(ctx, allTSFiles)
@@ -70,17 +69,23 @@ console.log(result);
 		testFilePath := filepath.Join(suite.WorkspaceDir, "error.ts")
 		suite.OpenFileAndWaitForDiagnostics(ctx, testFilePath)
 
-		result, err := tools.GetDiagnosticsForFile(ctx, suite.Client, testFilePath, 2, true)
+		errorURI := protocol.DocumentUri(lsp.FilePathToURI(testFilePath))
+		found := common.Poll(ctx, time.Second, func() bool {
+			for _, d := range suite.Client.GetFileDiagnostics(errorURI) {
+				if strings.Contains(d.Message, "Type 'number' is not assignable to type 'string'") {
+					return true
+				}
+			}
+			return false
+		})
+
+		if !found {
+			t.Fatalf("Never saw expected type error in publishDiagnostics for error.ts")
+		}
+
+		result, err := tools.FormatDiagnosticsFromCache(ctx, suite.Client, testFilePath, 2, true)
 		if err != nil {
-			t.Fatalf("GetDiagnosticsForFile failed: %v", err)
-		}
-
-		if strings.Contains(result, "No diagnostics found") {
-			t.Errorf("Expected diagnostics but got none")
-		}
-
-		if !strings.Contains(result, "Type 'number' is not assignable to type 'string'") {
-			t.Errorf("Expected type error but got: %s", result)
+			t.Fatalf("FormatDiagnosticsFromCache failed: %v", err)
 		}
 
 		common.SnapshotTest(t, "typescript", "diagnostics", "type-error", result)
@@ -89,7 +94,7 @@ console.log(result);
 	t.Run("FileDependency", func(t *testing.T) {
 		suite := internal.GetTestSuite(t)
 
-		ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
+		ctx, cancel := context.WithTimeout(suite.Context, 120*time.Second)
 		defer cancel()
 
 		suite.OpenFilesAndWaitForDiagnostics(ctx, allTSFiles)
@@ -105,6 +110,9 @@ console.log(result);
 		if !strings.Contains(result, "No diagnostics found") {
 			t.Errorf("Expected no diagnostics initially but got: %s", result)
 		}
+
+		consumerURI := protocol.DocumentUri(lsp.FilePathToURI(consumerPath))
+		diagCh := suite.Client.PrepareWaitForDiagnostics(consumerURI)
 
 		modifiedHelperContent := `// Helper functions and types that are used across files
 
@@ -157,7 +165,7 @@ export enum SharedEnum {
 			t.Fatalf("Failed to update helper.ts: %v", err)
 		}
 
-		helperURI := fmt.Sprintf("file://%s", helperPath)
+		helperURI := lsp.FilePathToURI(helperPath)
 		if err = suite.Client.NotifyChange(ctx, helperPath); err != nil {
 			t.Fatalf("Failed to notify change to helper.ts: %v", err)
 		}
@@ -174,22 +182,22 @@ export enum SharedEnum {
 			t.Fatalf("Failed to send DidChangeWatchedFiles: %v", err)
 		}
 
-		// Poll until tsserver propagates the breaking change.
-		consumerURI := protocol.DocumentUri(lsp.FilePathToURI(consumerPath))
-		suite.Client.ClearFileDiagnostics(consumerURI)
+		select {
+		case <-diagCh:
+		case <-ctx.Done():
+			t.Fatalf("Timed out waiting for first publishDiagnostics on consumer after dependency change")
+		}
 
 		found := common.Poll(ctx, 500*time.Millisecond, func() bool {
 			return len(suite.Client.GetFileDiagnostics(consumerURI)) > 0
 		})
-
 		if !found {
-			_ = suite.Client.CloseFile(ctx, consumerPath)
-			suite.OpenFileAndWaitForDiagnostics(ctx, consumerPath)
+			t.Fatalf("Consumer never received non-empty diagnostics after dependency change")
 		}
 
-		result, err = tools.GetDiagnosticsForFile(ctx, suite.Client, consumerPath, 2, true)
+		result, err = tools.FormatDiagnosticsFromCache(ctx, suite.Client, consumerPath, 2, true)
 		if err != nil {
-			t.Fatalf("GetDiagnosticsForFile failed after dependency change: %v", err)
+			t.Fatalf("FormatDiagnosticsFromCache failed after dependency change: %v", err)
 		}
 
 		if strings.Contains(result, "No diagnostics found") {

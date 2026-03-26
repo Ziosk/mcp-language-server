@@ -93,6 +93,10 @@ func TestDiagnostics(t *testing.T) {
 			t.Errorf("Expected no diagnostics initially but got: %s", result)
 		}
 
+		consumerURI := protocol.DocumentUri(lsp.FilePathToURI(consumerPath))
+		// Register before the breaking change so we do not miss publishDiagnostics.
+		diagCh := suite.Client.PrepareWaitForDiagnostics(consumerURI)
+
 		modifiedHelperContent := `// Helper functions for testing
 
 // A function that will be referenced from other files
@@ -121,30 +125,22 @@ pub fn helper_function(value: i32) -> String {
 			t.Fatalf("Failed to send DidChangeWatchedFiles: %v", err)
 		}
 
-		consumerURI := protocol.DocumentUri(lsp.FilePathToURI(consumerPath))
-		suite.Client.ClearFileDiagnostics(consumerURI)
+		select {
+		case <-diagCh:
+		case <-ctx.Done():
+			t.Fatalf("Timed out waiting for first publishDiagnostics on consumer after dependency change")
+		}
 
-		found := common.Poll(ctx, time.Second, func() bool {
+		found := common.Poll(ctx, 500*time.Millisecond, func() bool {
 			return len(suite.Client.GetFileDiagnostics(consumerURI)) > 0
 		})
-
 		if !found {
-			// Fallback: close and reopen consumer to force re-analysis.
-			_ = suite.Client.CloseFile(ctx, consumerPath)
-			suite.OpenFileAndWaitForDiagnostics(ctx, consumerPath)
-
-			found = common.Poll(ctx, time.Second, func() bool {
-				return len(suite.Client.GetFileDiagnostics(consumerURI)) > 0
-			})
+			t.Fatalf("Consumer never received non-empty diagnostics after dependency change")
 		}
 
-		if !found {
-			t.Skip("rust-analyzer did not propagate dependency change to consumer")
-		}
-
-		result, err = tools.GetDiagnosticsForFile(ctx, suite.Client, consumerPath, 2, true)
+		result, err = tools.FormatDiagnosticsFromCache(ctx, suite.Client, consumerPath, 2, true)
 		if err != nil {
-			t.Fatalf("GetDiagnosticsForFile failed after dependency change: %v", err)
+			t.Fatalf("FormatDiagnosticsFromCache failed after dependency change: %v", err)
 		}
 
 		if strings.Contains(result, "No diagnostics found") {

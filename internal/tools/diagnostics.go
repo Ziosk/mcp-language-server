@@ -63,6 +63,35 @@ func GetDiagnosticsForFile(ctx context.Context, client *lsp.Client, filePath str
 
 	diagnostics := client.GetFileDiagnostics(uri)
 
+	return formatDiagnosticsReport(ctx, client, filePath, uri, diagnostics, contextLines, showLineNumbers)
+}
+
+// FormatDiagnosticsFromCache formats diagnostics already stored on the client from
+// publishDiagnostics, without clearing the cache or requesting a refresh. Use after
+// polling GetFileDiagnostics when pull diagnostics (textDocument/diagnostic) is
+// unavailable or flaky.
+func FormatDiagnosticsFromCache(ctx context.Context, client *lsp.Client, filePath string, contextLines int, showLineNumbers bool) (string, error) {
+	if envLines := os.Getenv("LSP_CONTEXT_LINES"); envLines != "" {
+		if val, err := strconv.Atoi(envLines); err == nil && val >= 0 {
+			contextLines = val
+		}
+	}
+
+	uri := protocol.DocumentUri(lsp.FilePathToURI(filePath))
+	diagnostics := client.GetFileDiagnostics(uri)
+
+	return formatDiagnosticsReport(ctx, client, filePath, uri, diagnostics, contextLines, showLineNumbers)
+}
+
+func formatDiagnosticsReport(
+	ctx context.Context,
+	client *lsp.Client,
+	filePath string,
+	uri protocol.DocumentUri,
+	diagnostics []protocol.Diagnostic,
+	contextLines int,
+	showLineNumbers bool,
+) (string, error) {
 	if len(diagnostics) == 0 {
 		return "No diagnostics found for " + filePath, nil
 	}

@@ -237,6 +237,9 @@ func (ts *TestSuite) OpenFileAndWaitForDiagnostics(ctx context.Context, absPath 
 	if err := ts.Client.OpenFile(ctx, absPath); err != nil {
 		ts.t.Logf("OpenFile %s: %v", filepath.Base(absPath), err)
 	}
+	if err := ts.Client.NotifyChange(ctx, absPath); err != nil {
+		ts.t.Logf("NotifyChange %s: %v", filepath.Base(absPath), err)
+	}
 	select {
 	case <-ch:
 		return true
@@ -250,18 +253,25 @@ func (ts *TestSuite) OpenFileAndWaitForDiagnostics(ctx context.Context, absPath 
 // the language server has published diagnostics for every file, or the context
 // expires. All waiters are registered before any file is opened to avoid races.
 func (ts *TestSuite) OpenFilesAndWaitForDiagnostics(ctx context.Context, relPaths []string) {
-	type fileWaiter struct {
-		absPath string
-		ch      <-chan struct{}
+	type fileWaiterState struct {
+		absPath    string
+		ch         <-chan struct{}
+		alreadySeen bool // diagnostics were already cached at waiter registration time
 	}
 
-	// Register ALL waiters first so no notification can be missed.
-	waiters := make([]fileWaiter, 0, len(relPaths))
+	// Register waiters only for files the server has not yet published.
+	// If publishDiagnostics already arrived during workspace init (before this
+	// function was called), the file is considered indexed and we skip the wait.
+	waiters := make([]fileWaiterState, 0, len(relPaths))
 	for _, rel := range relPaths {
 		absPath := filepath.Join(ts.WorkspaceDir, filepath.FromSlash(rel))
 		uri := protocol.DocumentUri(lsp.FilePathToURI(absPath))
-		ch := ts.Client.PrepareWaitForDiagnostics(uri)
-		waiters = append(waiters, fileWaiter{absPath, ch})
+		_, alreadySeen := ts.Client.GetFileDiagnosticsCached(uri)
+		var ch <-chan struct{}
+		if !alreadySeen {
+			ch = ts.Client.PrepareWaitForDiagnostics(uri)
+		}
+		waiters = append(waiters, fileWaiterState{absPath, ch, alreadySeen})
 	}
 
 	// Open all files.
@@ -271,8 +281,22 @@ func (ts *TestSuite) OpenFilesAndWaitForDiagnostics(ctx context.Context, relPath
 		}
 	}
 
+	// For files that weren't yet cached, nudge the server with didChange so the
+	// waiter cannot be starved if didOpen alone doesn't produce a publish.
+	for _, w := range waiters {
+		if !w.alreadySeen {
+			if err := ts.Client.NotifyChange(ctx, w.absPath); err != nil {
+				ts.t.Logf("NotifyChange %s: %v", filepath.Base(w.absPath), err)
+			}
+		}
+	}
+
 	// Wait for each file to be processed.
 	for _, w := range waiters {
+		if w.alreadySeen {
+			ts.t.Logf("Indexed (cached): %s", filepath.Base(w.absPath))
+			continue
+		}
 		select {
 		case <-w.ch:
 			ts.t.Logf("Indexed: %s", filepath.Base(w.absPath))
