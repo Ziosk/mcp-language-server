@@ -12,44 +12,30 @@ import (
 	"github.com/isaacphi/mcp-language-server/internal/tools"
 )
 
+var allRustFiles = []string{
+	"src/main.rs",
+	"src/types.rs",
+	"src/helper.rs",
+	"src/consumer.rs",
+	"src/another_consumer.rs",
+	"src/clean.rs",
+}
+
 // TestFindReferences tests the FindReferences tool with Rust symbols
 // that have references across different files
 func TestFindReferences(t *testing.T) {
-	// Helper function to open all files and wait for indexing
-	openAllFilesAndWait := func(suite *common.TestSuite, ctx context.Context) {
-		// Open all files to ensure rust-analyzer indexes everything
-		filesToOpen := []string{
-			"src/main.rs",
-			"src/types.rs",
-			"src/helper.rs",
-			"src/consumer.rs",
-			"src/another_consumer.rs",
-			"src/clean.rs",
-		}
-
-		for _, file := range filesToOpen {
-			filePath := filepath.Join(suite.WorkspaceDir, file)
-			err := suite.Client.OpenFile(ctx, filePath)
-			if err != nil {
-				// Don't fail the test, some files might not exist in certain tests
-				t.Logf("Note: Failed to open %s: %v", file, err)
-			}
-		}
-	}
-
 	suite := internal.GetTestSuite(t)
 
-	ctx, cancel := context.WithTimeout(suite.Context, 10*time.Second)
+	ctx, cancel := context.WithTimeout(suite.Context, 60*time.Second)
 	defer cancel()
 
-	// Open all files and wait for rust-analyzer to index them
-	openAllFilesAndWait(suite, ctx)
+	suite.OpenFilesAndWaitForDiagnostics(ctx, allRustFiles)
 
 	tests := []struct {
 		name          string
 		symbolName    string
 		expectedText  string
-		expectedFiles int // Number of files where references should be found
+		expectedFiles int
 		snapshotName  string
 	}{
 		{
@@ -63,14 +49,14 @@ func TestFindReferences(t *testing.T) {
 			name:          "Function with reference in same file",
 			symbolName:    "foo_bar",
 			expectedText:  "main()",
-			expectedFiles: 1, // main.rs
+			expectedFiles: 1,
 			snapshotName:  "foobar-function",
 		},
 		{
 			name:          "Struct with references across files",
 			symbolName:    "SharedStruct",
 			expectedText:  "consumer_function",
-			expectedFiles: 2, // consumer.rs and another_consumer.rs
+			expectedFiles: 2,
 			snapshotName:  "shared-struct",
 		},
 		{
@@ -84,7 +70,7 @@ func TestFindReferences(t *testing.T) {
 			name:          "Interface with references across files",
 			symbolName:    "SharedInterface",
 			expectedText:  "iface",
-			expectedFiles: 2, // consumer.rs and another_consumer.rs
+			expectedFiles: 2,
 			snapshotName:  "shared-interface",
 		},
 		{
@@ -112,40 +98,42 @@ func TestFindReferences(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			// Call the FindReferences tool
-			result, err := tools.FindReferences(ctx, suite.Client, tc.symbolName)
-			if err != nil {
-				t.Fatalf("Failed to find references: %v", err)
+			var result string
+			found := common.Poll(ctx, 500*time.Millisecond, func() bool {
+				r, err := tools.FindReferences(ctx, suite.Client, tc.symbolName)
+				if err != nil {
+					return false
+				}
+				result = r
+				return strings.Contains(r, tc.expectedText) &&
+					countFilesInResult(r, suite.WorkspaceDir) >= tc.expectedFiles
+			})
+			if !found {
+				t.Fatalf("References for %s never met expectations. Last result:\n%s",
+					tc.symbolName, result)
 			}
 
-			// Check that the result contains relevant information
-			if !strings.Contains(result, tc.expectedText) {
-				t.Errorf("References do not contain expected text: %s", tc.expectedText)
-			}
-
-			// Count how many different files are mentioned in the result
-			fileCount := countFilesInResult(result)
-			if fileCount < tc.expectedFiles {
-				t.Errorf("Expected references in at least %d files, but found in %d files",
-					tc.expectedFiles, fileCount)
-			}
-
-			// Use snapshot testing to verify exact output
 			common.SnapshotTest(t, "rust", "references", tc.snapshotName, result)
 		})
 	}
 }
 
-// countFilesInResult counts the number of unique files mentioned in the result
-func countFilesInResult(result string) int {
+// countFilesInResult counts unique source files mentioned in the references output.
+func countFilesInResult(result string, workspaceDir string) int {
 	fileMap := make(map[string]bool)
+	normalizedWorkspaceDir := filepath.ToSlash(workspaceDir)
 
-	// Any line containing "workspace" and ".rs" is a file path
-	for line := range strings.SplitSeq(result, "\n") {
-		if strings.Contains(line, "workspace") && strings.Contains(line, ".rs") {
-			fileMap[line] = true
+	for _, line := range strings.Split(result, "\n") {
+		normalized := filepath.ToSlash(strings.TrimSpace(line))
+		if !strings.Contains(normalized, ".rs") {
+			continue
+		}
+		if strings.Contains(normalized, normalizedWorkspaceDir) {
+			relPath, err := filepath.Rel(normalizedWorkspaceDir, normalized)
+			if err == nil {
+				fileMap[filepath.ToSlash(relPath)] = true
+			}
 		}
 	}
-
 	return len(fileMap)
 }

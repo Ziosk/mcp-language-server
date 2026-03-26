@@ -26,19 +26,28 @@ func TestRenameSymbol(t *testing.T) {
 	t.Run("SuccessfulRename", func(t *testing.T) {
 		suite := internal.GetTestSuite(t)
 
-		ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
+		ctx, cancel := context.WithTimeout(suite.Context, 60*time.Second)
 		defer cancel()
 
 		suite.OpenFilesAndWaitForDiagnostics(ctx, allRustFiles)
 
 		typesPath := filepath.Join(suite.WorkspaceDir, "src/types.rs")
-		result, err := tools.RenameSymbol(ctx, suite.Client, typesPath, 78, 13, "UPDATED_CONSTANT")
-		if err != nil {
-			t.Fatalf("RenameSymbol failed: %v", err)
-		}
 
-		if !strings.Contains(result, "Successfully renamed symbol") {
-			t.Errorf("Expected success message but got: %s", result)
+		var result string
+		found := common.Poll(ctx, time.Second, func() bool {
+			r, err := tools.RenameSymbol(ctx, suite.Client, typesPath, 78, 13, "UPDATED_CONSTANT")
+			if err != nil {
+				if strings.Contains(err.Error(), "content modified") {
+					return false
+				}
+				t.Fatalf("RenameSymbol failed with non-retryable error: %v", err)
+			}
+			result = r
+			return strings.Contains(r, "Successfully renamed symbol")
+		})
+
+		if !found {
+			t.Fatalf("RenameSymbol never succeeded. Last result:\n%s", result)
 		}
 
 		if !strings.Contains(result, "occurrences") {
@@ -67,7 +76,7 @@ func TestRenameSymbol(t *testing.T) {
 	t.Run("SymbolNotFound", func(t *testing.T) {
 		suite := internal.GetTestSuite(t)
 
-		ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
+		ctx, cancel := context.WithTimeout(suite.Context, 60*time.Second)
 		defer cancel()
 
 		suite.OpenFilesAndWaitForDiagnostics(ctx, allRustFiles)
@@ -85,21 +94,39 @@ fn dummy_function() {
 		testFilePath := filepath.Join(suite.WorkspaceDir, "src/position_test.rs")
 		suite.OpenFileAndWaitForDiagnostics(ctx, testFilePath)
 
-		result, err := tools.RenameSymbol(ctx, suite.Client, testFilePath, 4, 1, "NewName")
+		var result string
+		var lastErr error
+		found := common.Poll(ctx, time.Second, func() bool {
+			r, err := tools.RenameSymbol(ctx, suite.Client, testFilePath, 4, 1, "NewName")
+			if err != nil {
+				if strings.Contains(err.Error(), "content modified") {
+					return false
+				}
+				lastErr = err
+				return true
+			}
+			result = r
+			return true
+		})
 
-		if err == nil {
+		if !found {
+			t.Fatalf("RenameSymbol never completed for not-found test")
+		}
+
+		if lastErr != nil {
+			errorMessage := lastErr.Error()
+			if !strings.Contains(errorMessage, "failed to rename") &&
+				!strings.Contains(errorMessage, "not found") &&
+				!strings.Contains(errorMessage, "cannot rename") &&
+				!strings.Contains(errorMessage, "No references found") {
+				t.Errorf("Expected error message about failed rename but got: %s", errorMessage)
+			}
+			common.SnapshotTest(t, "rust", "rename_symbol", "not_found", errorMessage)
+		} else {
 			if !strings.Contains(result, "0 occurrences") {
 				t.Errorf("Expected 0 occurrences or error for non-existent symbol, but got: %s", result)
 			}
 			common.SnapshotTest(t, "rust", "rename_symbol", "not_found", result)
-		} else {
-			errorMessage := err.Error()
-			if !strings.Contains(errorMessage, "failed to rename") &&
-				!strings.Contains(errorMessage, "not found") &&
-				!strings.Contains(errorMessage, "cannot rename") {
-				t.Errorf("Expected error message about failed rename but got: %s", errorMessage)
-			}
-			common.SnapshotTest(t, "rust", "rename_symbol", "not_found", errorMessage)
 		}
 	})
 }

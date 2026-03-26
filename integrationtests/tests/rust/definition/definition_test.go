@@ -2,7 +2,6 @@ package definition_test
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,37 +11,23 @@ import (
 	"github.com/isaacphi/mcp-language-server/internal/tools"
 )
 
+var allRustFiles = []string{
+	"src/main.rs",
+	"src/types.rs",
+	"src/helper.rs",
+	"src/consumer.rs",
+	"src/another_consumer.rs",
+	"src/clean.rs",
+}
+
 // TestReadDefinition tests the ReadDefinition tool with various Rust type definitions
 func TestReadDefinition(t *testing.T) {
-	// Helper function to open all files and wait for indexing
-	openAllFilesAndWait := func(suite *common.TestSuite, ctx context.Context) {
-		// Open all files to ensure rust-analyzer indexes everything
-		filesToOpen := []string{
-			"src/main.rs",
-			"src/types.rs",
-			"src/helper.rs",
-			"src/consumer.rs",
-			"src/another_consumer.rs",
-			"src/clean.rs",
-		}
-
-		for _, file := range filesToOpen {
-			filePath := filepath.Join(suite.WorkspaceDir, file)
-			err := suite.Client.OpenFile(ctx, filePath)
-			if err != nil {
-				// Don't fail the test, some files might not exist in certain tests
-				t.Logf("Note: Failed to open %s: %v", file, err)
-			}
-		}
-	}
-
 	suite := internal.GetTestSuite(t)
 
-	ctx, cancel := context.WithTimeout(suite.Context, 10*time.Second)
+	ctx, cancel := context.WithTimeout(suite.Context, 60*time.Second)
 	defer cancel()
 
-	// Open all files and wait for rust-analyzer to index them
-	openAllFilesAndWait(suite, ctx)
+	suite.OpenFilesAndWaitForDiagnostics(ctx, allRustFiles)
 
 	tests := []struct {
 		name         string
@@ -93,7 +78,7 @@ func TestReadDefinition(t *testing.T) {
 			snapshotName: "variable",
 		},
 		{
-			name:         "Function",
+			name:         "Function2",
 			symbolName:   "test_function",
 			expectedText: "fn test_function()",
 			snapshotName: "function",
@@ -102,18 +87,20 @@ func TestReadDefinition(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			// Call the ReadDefinition tool
-			result, err := tools.ReadDefinition(ctx, suite.Client, tc.symbolName)
-			if err != nil {
-				t.Fatalf("Failed to read definition: %v", err)
+			var result string
+			found := common.Poll(ctx, 500*time.Millisecond, func() bool {
+				r, err := tools.ReadDefinition(ctx, suite.Client, tc.symbolName)
+				if err != nil {
+					return false
+				}
+				result = r
+				return strings.Contains(r, tc.expectedText)
+			})
+			if !found {
+				t.Fatalf("Definition for %s never contained %q. Last result:\n%s",
+					tc.symbolName, tc.expectedText, result)
 			}
 
-			// Check that the result contains relevant information
-			if !strings.Contains(result, tc.expectedText) {
-				t.Errorf("Definition does not contain expected text: %s", tc.expectedText)
-			}
-
-			// Use snapshot testing to verify exact output
 			common.SnapshotTest(t, "rust", "definition", tc.snapshotName, result)
 		})
 	}

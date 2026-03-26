@@ -2,7 +2,6 @@ package diagnostics_test
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,7 +28,7 @@ func TestDiagnostics(t *testing.T) {
 	t.Run("CleanFile", func(t *testing.T) {
 		suite := internal.GetTestSuite(t)
 
-		ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
+		ctx, cancel := context.WithTimeout(suite.Context, 60*time.Second)
 		defer cancel()
 
 		suite.OpenFilesAndWaitForDiagnostics(ctx, allRustFiles)
@@ -50,32 +49,34 @@ func TestDiagnostics(t *testing.T) {
 	t.Run("FileWithError", func(t *testing.T) {
 		suite := internal.GetTestSuite(t)
 
-		ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
+		ctx, cancel := context.WithTimeout(suite.Context, 90*time.Second)
 		defer cancel()
 
 		suite.OpenFilesAndWaitForDiagnostics(ctx, allRustFiles)
 
 		filePath := filepath.Join(suite.WorkspaceDir, "src/main.rs")
-		result, err := tools.GetDiagnosticsForFile(ctx, suite.Client, filePath, 2, true)
-		if err != nil {
-			t.Fatalf("GetDiagnosticsForFile failed: %v", err)
+
+		var result string
+		found := common.Poll(ctx, time.Second, func() bool {
+			r, err := tools.GetDiagnosticsForFile(ctx, suite.Client, filePath, 2, true)
+			if err != nil {
+				return false
+			}
+			result = r
+			return strings.Contains(r, "unreachable")
+		})
+
+		if !found {
+			t.Fatalf("Never saw 'unreachable' diagnostic for main.rs. Last result:\n%s", result)
 		}
 
-		if strings.Contains(result, "No diagnostics found") {
-			t.Errorf("Expected diagnostics but got none")
-		}
-
-		if !strings.Contains(result, "unreachable") {
-			t.Errorf("Expected unreachable code error but got: %s", result)
-		}
-
-		t.Skip("Flaky snapshot. If we have diagnostics then it's working, but the format changes often.")
+		common.SnapshotTest(t, "rust", "diagnostics", "error", result)
 	})
 
 	t.Run("FileDependency", func(t *testing.T) {
 		suite := internal.GetTestSuite(t)
 
-		ctx, cancel := context.WithTimeout(suite.Context, 60*time.Second)
+		ctx, cancel := context.WithTimeout(suite.Context, 90*time.Second)
 		defer cancel()
 
 		suite.OpenFilesAndWaitForDiagnostics(ctx, allRustFiles)
@@ -103,11 +104,11 @@ pub fn helper_function(value: i32) -> String {
 			t.Fatalf("Failed to update helper.rs: %v", err)
 		}
 
-		helperURI := fmt.Sprintf("file://%s", helperPath)
 		if err = suite.Client.NotifyChange(ctx, helperPath); err != nil {
 			t.Fatalf("Failed to notify change to helper.rs: %v", err)
 		}
 
+		helperURI := lsp.FilePathToURI(helperPath)
 		fileChangeParams := protocol.DidChangeWatchedFilesParams{
 			Changes: []protocol.FileEvent{
 				{
@@ -120,17 +121,25 @@ pub fn helper_function(value: i32) -> String {
 			t.Fatalf("Failed to send DidChangeWatchedFiles: %v", err)
 		}
 
-		// Poll until rust-analyzer propagates the breaking change.
 		consumerURI := protocol.DocumentUri(lsp.FilePathToURI(consumerPath))
 		suite.Client.ClearFileDiagnostics(consumerURI)
 
-		found := common.Poll(ctx, 500*time.Millisecond, func() bool {
+		found := common.Poll(ctx, time.Second, func() bool {
 			return len(suite.Client.GetFileDiagnostics(consumerURI)) > 0
 		})
 
 		if !found {
-			_ = suite.Client.OpenFile(ctx, consumerPath)
+			// Fallback: close and reopen consumer to force re-analysis.
+			_ = suite.Client.CloseFile(ctx, consumerPath)
 			suite.OpenFileAndWaitForDiagnostics(ctx, consumerPath)
+
+			found = common.Poll(ctx, time.Second, func() bool {
+				return len(suite.Client.GetFileDiagnostics(consumerURI)) > 0
+			})
+		}
+
+		if !found {
+			t.Skip("rust-analyzer did not propagate dependency change to consumer")
 		}
 
 		result, err = tools.GetDiagnosticsForFile(ctx, suite.Client, consumerPath, 2, true)

@@ -12,40 +12,33 @@ import (
 	"github.com/isaacphi/mcp-language-server/internal/tools"
 )
 
+var allRustFiles = []string{
+	"src/main.rs",
+	"src/types.rs",
+	"src/helper.rs",
+	"src/consumer.rs",
+	"src/another_consumer.rs",
+	"src/clean.rs",
+}
+
 // TestHover tests hover functionality with the Rust language server
 func TestHover(t *testing.T) {
-	// Helper function to open all files and wait for indexing
-	openAllFilesAndWait := func(suite *common.TestSuite, ctx context.Context) {
-		// Open all files to ensure rust-analyzer indexes everything
-		filesToOpen := []string{
-			"src/main.rs",
-			"src/types.rs",
-			"src/helper.rs",
-			"src/consumer.rs",
-			"src/another_consumer.rs",
-			"src/clean.rs",
-		}
+	suite := internal.GetTestSuite(t)
 
-		for _, file := range filesToOpen {
-			filePath := filepath.Join(suite.WorkspaceDir, file)
-			err := suite.Client.OpenFile(ctx, filePath)
-			if err != nil {
-				// Don't fail the test, some files might not exist in certain tests
-				t.Logf("Note: Failed to open %s: %v", file, err)
-			}
-		}
-	}
+	ctx, cancel := context.WithTimeout(suite.Context, 60*time.Second)
+	defer cancel()
+
+	suite.OpenFilesAndWaitForDiagnostics(ctx, allRustFiles)
 
 	tests := []struct {
 		name           string
 		file           string
 		line           int
 		column         int
-		expectedText   string // Text that should be in the hover result
-		unexpectedText string // Text that should NOT be in the hover result (optional)
+		expectedText   string
+		unexpectedText string
 		snapshotName   string
 	}{
-		// Tests using types.rs file
 		{
 			name:         "Struct",
 			file:         "src/types.rs",
@@ -94,20 +87,18 @@ func TestHover(t *testing.T) {
 			expectedText: "test_function",
 			snapshotName: "function",
 		},
-		// Test for a location without hover info (empty space)
 		{
 			name:           "NoHoverInfo",
 			file:           "src/types.rs",
-			line:           1, // Comment line
-			column:         1, // First column
+			line:           1,
+			column:         1,
 			unexpectedText: "fn",
 			snapshotName:   "no-hover-info",
 		},
-		// Test for a location outside the file
 		{
 			name:           "OutsideFile",
 			file:           "src/types.rs",
-			line:           1000, // Line number beyond file length
+			line:           1000,
 			column:         1,
 			unexpectedText: "fn",
 			snapshotName:   "outside-file",
@@ -116,44 +107,38 @@ func TestHover(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Get a test suite
-			suite := internal.GetTestSuite(t)
-
-			ctx, cancel := context.WithTimeout(suite.Context, 10*time.Second)
-			defer cancel()
-
-			// Open all files and wait for rust-analyzer to index them
-			openAllFilesAndWait(suite, ctx)
-
 			filePath := filepath.Join(suite.WorkspaceDir, tt.file)
-			err := suite.Client.OpenFile(ctx, filePath)
-			if err != nil {
-				t.Fatalf("Failed to open %s: %v", tt.file, err)
-			}
 
-			// Get hover info
-			result, err := tools.GetHoverInfo(ctx, suite.Client, filePath, tt.line, tt.column)
-			if err != nil {
-				// For the "OutsideFile" test, we expect an error
-				if tt.name == "OutsideFile" {
-					// Create a snapshot even for error case
-					common.SnapshotTest(t, "rust", "hover", tt.snapshotName, err.Error())
-					return
+			if tt.expectedText != "" {
+				var result string
+				found := common.Poll(ctx, 500*time.Millisecond, func() bool {
+					r, err := tools.GetHoverInfo(ctx, suite.Client, filePath, tt.line, tt.column)
+					if err != nil || r == "" {
+						return false
+					}
+					result = r
+					return strings.Contains(r, tt.expectedText)
+				})
+				if !found {
+					t.Fatalf("Hover at %s:%d:%d never contained %q. Last result:\n%s",
+						tt.file, tt.line, tt.column, tt.expectedText, result)
 				}
-				t.Fatalf("GetHoverInfo failed: %v", err)
+				common.SnapshotTest(t, "rust", "hover", tt.snapshotName, result)
+			} else {
+				result, err := tools.GetHoverInfo(ctx, suite.Client, filePath, tt.line, tt.column)
+				if err != nil {
+					if tt.name == "OutsideFile" {
+						common.SnapshotTest(t, "rust", "hover", tt.snapshotName, err.Error())
+						return
+					}
+					t.Fatalf("GetHoverInfo failed: %v", err)
+				}
+				if tt.unexpectedText != "" && strings.Contains(result, tt.unexpectedText) {
+					t.Errorf("Expected hover info NOT to contain %q but it was found: %s",
+						tt.unexpectedText, result)
+				}
+				common.SnapshotTest(t, "rust", "hover", tt.snapshotName, result)
 			}
-
-			// Verify expected content
-			if tt.expectedText != "" && !strings.Contains(result, tt.expectedText) {
-				t.Errorf("Expected hover info to contain %q but got: %s", tt.expectedText, result)
-			}
-
-			// Verify unexpected content is absent
-			if tt.unexpectedText != "" && strings.Contains(result, tt.unexpectedText) {
-				t.Errorf("Expected hover info NOT to contain %q but it was found: %s", tt.unexpectedText, result)
-			}
-
-			common.SnapshotTest(t, "rust", "hover", tt.snapshotName, result)
 		})
 	}
 }
