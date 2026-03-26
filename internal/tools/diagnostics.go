@@ -23,8 +23,14 @@ func GetDiagnosticsForFile(ctx context.Context, client *lsp.Client, filePath str
 
 	uri := protocol.DocumentUri(lsp.FilePathToURI(filePath))
 
-	// Clear stale cached diagnostics so we only return fresh results
+	// Clear stale cached diagnostics so we only return fresh results.
 	client.ClearFileDiagnostics(uri)
+
+	// Register the waiter BEFORE triggering analysis so a fast server cannot
+	// publish diagnostics between the trigger and the Wait call.
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	diagCh := client.PrepareWaitForDiagnostics(uri)
 
 	if client.IsFileOpen(filePath) {
 		err := client.NotifyChange(ctx, filePath)
@@ -38,20 +44,21 @@ func GetDiagnosticsForFile(ctx context.Context, client *lsp.Client, filePath str
 		}
 	}
 
-	// Wait for clangd to publish diagnostics (up to 30s for large files)
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if !client.WaitForDiagnostics(waitCtx, uri) {
+	select {
+	case <-diagCh:
+		// Push diagnostics arrived — read the cache immediately before
+		// any subsequent notifications (e.g. from a watcher-triggered
+		// rebuild) can overwrite it.
+	case <-waitCtx.Done():
 		toolsLogger.Warn("Timed out waiting for diagnostics on %s", filePath)
-	}
-
-	// Try pull diagnostics as well (some LSP servers support it)
-	diagParams := protocol.DocumentDiagnosticParams{
-		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
-	}
-	_, err := client.Diagnostic(ctx, diagParams)
-	if err != nil {
-		toolsLogger.Debug("Pull diagnostics not supported: %v", err)
+		// Fallback: try pull diagnostics for servers that support it.
+		pullParams := protocol.DocumentDiagnosticParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		}
+		_, err := client.Diagnostic(ctx, pullParams)
+		if err != nil {
+			toolsLogger.Debug("Pull diagnostics not supported: %v", err)
+		}
 	}
 
 	diagnostics := client.GetFileDiagnostics(uri)

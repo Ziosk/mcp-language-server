@@ -13,6 +13,7 @@ import (
 
 	"github.com/isaacphi/mcp-language-server/internal/logging"
 	"github.com/isaacphi/mcp-language-server/internal/lsp"
+	"github.com/isaacphi/mcp-language-server/internal/protocol"
 	"github.com/isaacphi/mcp-language-server/internal/watcher"
 )
 
@@ -225,6 +226,61 @@ func (ts *TestSuite) Cleanup() {
 		ts.t.Logf("Log file: %s", ts.logFile)
 		ts.t.Logf("To clean up, run: rm -rf %s", ts.TempDir)
 	})
+}
+
+// OpenFileAndWaitForDiagnostics opens a single absolute-path file and blocks until
+// the language server publishes diagnostics for it (indicating the file has been
+// processed), or the context expires. Returns true if diagnostics were received.
+func (ts *TestSuite) OpenFileAndWaitForDiagnostics(ctx context.Context, absPath string) bool {
+	uri := protocol.DocumentUri(lsp.FilePathToURI(absPath))
+	ch := ts.Client.PrepareWaitForDiagnostics(uri)
+	if err := ts.Client.OpenFile(ctx, absPath); err != nil {
+		ts.t.Logf("OpenFile %s: %v", filepath.Base(absPath), err)
+	}
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		ts.t.Logf("Timed out waiting for diagnostics: %s", filepath.Base(absPath))
+		return false
+	}
+}
+
+// OpenFilesAndWaitForDiagnostics opens workspace-relative paths and blocks until
+// the language server has published diagnostics for every file, or the context
+// expires. All waiters are registered before any file is opened to avoid races.
+func (ts *TestSuite) OpenFilesAndWaitForDiagnostics(ctx context.Context, relPaths []string) {
+	type fileWaiter struct {
+		absPath string
+		ch      <-chan struct{}
+	}
+
+	// Register ALL waiters first so no notification can be missed.
+	waiters := make([]fileWaiter, 0, len(relPaths))
+	for _, rel := range relPaths {
+		absPath := filepath.Join(ts.WorkspaceDir, filepath.FromSlash(rel))
+		uri := protocol.DocumentUri(lsp.FilePathToURI(absPath))
+		ch := ts.Client.PrepareWaitForDiagnostics(uri)
+		waiters = append(waiters, fileWaiter{absPath, ch})
+	}
+
+	// Open all files.
+	for _, w := range waiters {
+		if err := ts.Client.OpenFile(ctx, w.absPath); err != nil {
+			ts.t.Logf("OpenFile %s: %v", filepath.Base(w.absPath), err)
+		}
+	}
+
+	// Wait for each file to be processed.
+	for _, w := range waiters {
+		select {
+		case <-w.ch:
+			ts.t.Logf("Indexed: %s", filepath.Base(w.absPath))
+		case <-ctx.Done():
+			ts.t.Logf("Timed out waiting for diagnostics: %s", filepath.Base(w.absPath))
+			return
+		}
+	}
 }
 
 // ReadFile reads a file from the workspace

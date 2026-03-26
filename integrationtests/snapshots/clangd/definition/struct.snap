@@ -1,7 +1,8 @@
 ---
 
 Symbol: TestStruct
-/TEST_OUTPUT/workspace/clangd/src/types.cpp
+/TEST_OUTPUT/workspace/src/types.cpp
+Kind: Class
 Range: L6:C1 - L8:C2
 
 6|struct TestStruct {

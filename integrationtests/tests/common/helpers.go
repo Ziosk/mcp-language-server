@@ -1,12 +1,14 @@
 package common
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Logger is an interface for logging in tests
@@ -91,29 +93,26 @@ func CleanupTestSuites(suites ...*TestSuite) {
 	}
 }
 
-// normalizePaths replaces absolute paths in the result with placeholder paths for consistent snapshots
+// normalizePaths replaces absolute paths in the result with placeholder paths for consistent snapshots.
+// Handles both Unix (/) and Windows (\) path separators.
 func normalizePaths(_ *testing.T, input string) string {
-	// No need to get the repo root - we're just looking for patterns
-
-	// Simple approach: just replace any path segments that contain workspace/
 	lines := strings.Split(input, "\n")
 	for i, line := range lines {
-		// Any line containing a path to a workspace file needs normalization
-		if strings.Contains(line, "/workspace/") {
-			// Extract everything after /workspace/
-			parts := strings.Split(line, "/workspace/")
+		// Normalize backslashes to forward slashes so the checks below work on Windows too.
+		normalized := strings.ReplaceAll(line, `\`, "/")
+
+		if strings.Contains(normalized, "/workspace/") {
+			parts := strings.Split(normalized, "/workspace/")
 			if len(parts) > 1 {
-				// Replace with a simple placeholder path
-				lines[i] = "/TEST_OUTPUT/workspace/" + parts[1]
+				lines[i] = "/TEST_OUTPUT/workspace/" + parts[len(parts)-1]
+				continue
 			}
 		}
-		// Some tests, e.g. clangd, may include fully qualified paths to the base /workspaces/ directory
-		if strings.Contains(line, "/workspaces/") {
-			// Extract everything after /workspace/
-			parts := strings.Split(line, "/workspaces/")
+		// Some tests, e.g. clangd, include fully qualified paths to the base /workspaces/ directory.
+		if strings.Contains(normalized, "/workspaces/") {
+			parts := strings.Split(normalized, "/workspaces/")
 			if len(parts) > 1 {
-				// Replace with a simple placeholder path
-				lines[i] = "/TEST_OUTPUT/workspace/" + parts[1]
+				lines[i] = "/TEST_OUTPUT/workspace/" + parts[len(parts)-1]
 			}
 		}
 	}
@@ -203,6 +202,29 @@ func SnapshotTest(t *testing.T, languageName, toolName, testName, actualResult s
 			t.Logf("Failed to write diff file: %v", err)
 		} else {
 			t.Logf("Wrote diff to: %s", diffFile)
+		}
+	}
+}
+
+// Poll calls fn at interval until it returns true or ctx expires.
+// Use this when a test needs to wait for a condition that may take multiple
+// LSP events to become true (e.g., cross-file diagnostics propagating after
+// a dependency change). For the common case of waiting for a single
+// publishDiagnostics notification, prefer OpenFileAndWaitForDiagnostics.
+func Poll(ctx context.Context, interval time.Duration, fn func() bool) bool {
+	if fn() {
+		return true
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+			if fn() {
+				return true
+			}
 		}
 	}
 }

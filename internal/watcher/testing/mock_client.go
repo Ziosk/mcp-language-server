@@ -136,11 +136,21 @@ func (m *MockLSPClient) CountEvents(uri string, eventType protocol.FileChangeTyp
 	return count
 }
 
-// ResetEvents clears the recorded events
+// ResetEvents clears the recorded events and drains any stale signals from the
+// eventsReceived channel so that a subsequent WaitForEvent call only returns
+// when a NEW event arrives after the reset.
 func (m *MockLSPClient) ResetEvents() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.events = []FileEvent{}
+	m.mu.Unlock()
+
+	for {
+		select {
+		case <-m.eventsReceived:
+		default:
+			return
+		}
+	}
 }
 
 // WaitForEvent waits for at least one event to be received or context to be done

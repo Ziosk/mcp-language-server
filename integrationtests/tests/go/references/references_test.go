@@ -16,8 +16,13 @@ import (
 func TestFindReferences(t *testing.T) {
 	suite := internal.GetTestSuite(t)
 
-	ctx, cancel := context.WithTimeout(suite.Context, 10*time.Second)
+	ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
 	defer cancel()
+
+	// Open all files and wait for gopls to index them so cross-file references resolve.
+	suite.OpenFilesAndWaitForDiagnostics(ctx, []string{
+		"main.go", "helper.go", "types.go", "consumer.go", "another_consumer.go", "clean.go",
+	})
 
 	tests := []struct {
 		name          string

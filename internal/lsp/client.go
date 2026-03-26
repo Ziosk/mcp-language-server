@@ -261,8 +261,13 @@ func (c *Client) Close() error {
 	// Attempt to close files but continue shutdown regardless
 	c.CloseAllFiles(ctx)
 
-	// Force kill the LSP process if it doesn't exit within timeout
+	// Force kill the LSP process if it doesn't exit within timeout.
+	// Use sync.Once so both the timeout goroutine and the normal
+	// completion path can safely signal without a double-close panic.
 	forcedKill := make(chan struct{})
+	var killOnce sync.Once
+	closeForcedKill := func() { killOnce.Do(func() { close(forcedKill) }) }
+
 	go func() {
 		select {
 		case <-time.After(2 * time.Second):
@@ -274,9 +279,8 @@ func (c *Client) Close() error {
 					lspLogger.Info("Process killed successfully")
 				}
 			}
-			close(forcedKill)
+			closeForcedKill()
 		case <-forcedKill:
-			// Channel closed from completion path
 			return
 		}
 	}()
@@ -288,7 +292,7 @@ func (c *Client) Close() error {
 
 	// Wait for process to exit
 	err := c.Cmd.Wait()
-	close(forcedKill) // Stop the force kill goroutine
+	closeForcedKill()
 
 	if c.jobCloser != nil {
 		if closeErr := c.jobCloser.Close(); closeErr != nil {
@@ -450,8 +454,7 @@ func (c *Client) CloseAllFiles(ctx context.Context) {
 
 	// First collect all URIs that need to be closed
 	for uri := range c.openFiles {
-		// Convert URI back to file path by trimming "file://" prefix
-		filePath := strings.TrimPrefix(uri, "file://")
+		filePath := protocol.DocumentUri(uri).Path()
 		filesToClose = append(filesToClose, filePath)
 	}
 	c.openFilesMu.Unlock()
@@ -480,6 +483,17 @@ func (c *Client) ClearFileDiagnostics(uri protocol.DocumentUri) {
 	c.diagnosticsMu.Lock()
 	delete(c.diagnostics, uri)
 	c.diagnosticsMu.Unlock()
+}
+
+// PrepareWaitForDiagnostics registers a waiter for uri and returns a channel
+// that will be closed when the next publishDiagnostics notification arrives for
+// that URI. Call this BEFORE opening the file so the notification cannot be missed.
+func (c *Client) PrepareWaitForDiagnostics(uri protocol.DocumentUri) <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	c.diagWaitersMu.Lock()
+	c.diagWaiters[uri] = append(c.diagWaiters[uri], ch)
+	c.diagWaitersMu.Unlock()
+	return ch
 }
 
 // WaitForDiagnostics blocks until a publishDiagnostics notification arrives for

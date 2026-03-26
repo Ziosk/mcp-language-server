@@ -2,7 +2,6 @@ package definition_test
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,34 +11,27 @@ import (
 	"github.com/isaacphi/mcp-language-server/internal/tools"
 )
 
+// allSourceFiles lists every .cpp file in the clangd workspace so clangd indexes
+// all symbols, not just the ones in main.cpp.
+var allSourceFiles = []string{
+	"src/main.cpp",
+	"src/helper.cpp",
+	"src/types.cpp",
+	"src/consumer.cpp",
+	"src/another_consumer.cpp",
+	"src/clean.cpp",
+}
+
 // TestReadDefinition tests the ReadDefinition tool with various C++ type definitions
 func TestReadDefinition(t *testing.T) {
-	// Helper function to open all files and wait for indexing
-	openAllFilesAndWait := func(suite *common.TestSuite, ctx context.Context) {
-		// Open one file so that clangd loads compiles commands and begins indexing
-		filesToOpen := []string{
-			"src/main.cpp",
-		}
-
-		for _, file := range filesToOpen {
-			filePath := filepath.Join(suite.WorkspaceDir, file)
-			err := suite.Client.OpenFile(ctx, filePath)
-			if err != nil {
-				// Don't fail the test, some files might not exist in certain tests
-				t.Logf("Note: Failed to open %s: %v", file, err)
-			}
-		}
-		// Wait for indexing to complete. clangd won't index files until they are opened.
-		time.Sleep(10 * time.Second)
-	}
-
 	suite := internal.GetTestSuite(t)
 
-	ctx, cancel := context.WithTimeout(suite.Context, 10*time.Second)
+	ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
 	defer cancel()
 
-	// Open all files and wait for clangd to index them
-	openAllFilesAndWait(suite, ctx)
+	// Open every source file and block until clangd has processed each one.
+	// This replaces the old fixed sleep and ensures symbols across all files are indexed.
+	suite.OpenFilesAndWaitForDiagnostics(ctx, allSourceFiles)
 
 	tests := []struct {
 		name         string
@@ -93,49 +85,27 @@ func TestReadDefinition(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			// Call the ReadDefinition tool
 			result, err := tools.ReadDefinition(ctx, suite.Client, tc.symbolName)
 			if err != nil {
 				t.Fatalf("Failed to read definition: %v", err)
 			}
 
-			// Check that the result contains relevant information
 			if !strings.Contains(result, tc.expectedText) {
-				t.Errorf("Definition does not contain expected text: %s", tc.expectedText)
+				t.Errorf("Definition does not contain expected text: %s\nGot: %s", tc.expectedText, result)
 			}
 
-			// Use snapshot testing to verify exact output
 			common.SnapshotTest(t, "clangd", "definition", tc.snapshotName, result)
 		})
 	}
 }
 
 func TestReadDefinitionInAnotherFile(t *testing.T) {
-	// Helper function to open all files and wait for indexing
-	openAllFilesAndWait := func(suite *common.TestSuite, ctx context.Context) {
-		// Open all files to ensure clangd indexes everything
-		filesToOpen := []string{
-			"src/main.cpp",
-		}
-
-		for _, file := range filesToOpen {
-			filePath := filepath.Join(suite.WorkspaceDir, file)
-			err := suite.Client.OpenFile(ctx, filePath)
-			if err != nil {
-				// Don't fail the test, some files might not exist in certain tests
-				t.Logf("Note: Failed to open %s: %v", file, err)
-			}
-		}
-		time.Sleep(5 * time.Second)
-	}
-
 	suite := internal.GetTestSuite(t)
 
-	ctx, cancel := context.WithTimeout(suite.Context, 10*time.Second)
+	ctx, cancel := context.WithTimeout(suite.Context, 20*time.Second)
 	defer cancel()
 
-	// Open all files and wait for clangd to index them
-	openAllFilesAndWait(suite, ctx)
+	suite.OpenFilesAndWaitForDiagnostics(ctx, allSourceFiles)
 
 	tests := []struct {
 		name         string
@@ -153,18 +123,15 @@ func TestReadDefinitionInAnotherFile(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			// Call the ReadDefinition tool
 			result, err := tools.ReadDefinition(ctx, suite.Client, tc.symbolName)
 			if err != nil {
 				t.Fatalf("Failed to read definition: %v", err)
 			}
 
-			// Check that the result contains relevant information
 			if !strings.Contains(result, tc.expectedText) {
-				t.Errorf("Definition does not contain expected text: %s", tc.expectedText)
+				t.Errorf("Definition does not contain expected text: %s\nGot: %s", tc.expectedText, result)
 			}
 
-			// Use snapshot testing to verify exact output
 			common.SnapshotTest(t, "clangd", "definition", tc.snapshotName, result)
 		})
 	}

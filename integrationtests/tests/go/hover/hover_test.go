@@ -86,19 +86,15 @@ func TestHover(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Get a test suite
 			suite := internal.GetTestSuite(t)
 
-			ctx, cancel := context.WithTimeout(suite.Context, 5*time.Second)
+			ctx, cancel := context.WithTimeout(suite.Context, 15*time.Second)
 			defer cancel()
 
+			// Open the file and wait for gopls to finish analyzing it before hovering.
 			filePath := filepath.Join(suite.WorkspaceDir, tt.file)
-			err := suite.Client.OpenFile(ctx, filePath)
-			if err != nil {
-				t.Fatalf("Failed to open %s: %v", tt.file, err)
-			}
+			suite.OpenFileAndWaitForDiagnostics(ctx, filePath)
 
-			// Get hover info
 			result, err := tools.GetHoverInfo(ctx, suite.Client, filePath, tt.line, tt.column)
 			if err != nil {
 				// For the "OutsideFile" test, we expect an error

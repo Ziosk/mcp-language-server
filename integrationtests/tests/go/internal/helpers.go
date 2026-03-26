@@ -21,7 +21,7 @@ func GetTestSuite(t *testing.T) *common.TestSuite {
 		Command:          "gopls",
 		Args:             []string{},
 		WorkspaceDir:     filepath.Join(repoRoot, "integrationtests/workspaces/go"),
-		InitializeTimeMs: 2000, // 2 seconds
+		InitializeTimeMs: 5000, // 5 seconds for gopls to index the module
 	}
 
 	// Create a test suite

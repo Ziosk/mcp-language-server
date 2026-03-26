@@ -11,12 +11,25 @@ import (
 	"github.com/isaacphi/mcp-language-server/internal/tools"
 )
 
+// allGoSourceFiles lists every .go file in the go workspace so gopls indexes all symbols.
+var allGoSourceFiles = []string{
+	"main.go",
+	"helper.go",
+	"types.go",
+	"consumer.go",
+	"another_consumer.go",
+	"clean.go",
+}
+
 // TestReadDefinition tests the ReadDefinition tool with various Go type definitions
 func TestReadDefinition(t *testing.T) {
 	suite := internal.GetTestSuite(t)
 
-	ctx, cancel := context.WithTimeout(suite.Context, 10*time.Second)
+	ctx, cancel := context.WithTimeout(suite.Context, 30*time.Second)
 	defer cancel()
+
+	// Open all source files and wait for gopls to finish indexing them.
+	suite.OpenFilesAndWaitForDiagnostics(ctx, allGoSourceFiles)
 
 	tests := []struct {
 		name         string

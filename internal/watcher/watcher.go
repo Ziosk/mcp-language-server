@@ -487,8 +487,10 @@ func (w *WorkspaceWatcher) matchesPattern(path string, pattern protocol.GlobPatt
 		return fullPathMatch || baseNameMatch
 	}
 
-	// For relative patterns
-	basePath = strings.TrimPrefix(basePath, "file://")
+	// For relative patterns — convert URI to a native path.
+	if strings.HasPrefix(basePath, "file://") {
+		basePath = protocol.DocumentUri(basePath).Path()
+	}
 	basePath = filepath.ToSlash(basePath)
 
 	// Make path relative to basePath for matching
