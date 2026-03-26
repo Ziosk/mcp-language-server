@@ -3,4 +3,4 @@ test_workspace::types
 pub trait TestInterface
 
 
-Is dyn-compatible
+Is not dyn-compatible due to having a method get_name that is not dispatchable due to having a non-dispatchable receiver type
